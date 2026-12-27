@@ -42,6 +42,7 @@ pub struct AppHistoryEntry {
 #[derive(Clone, Debug, Default)]
 pub struct UserSessionSummary {
     pub user_name: String,
+    pub user_sid: String,
     pub session_id: u32,
     pub process_count: usize,
     pub cpu_pct: f32,
@@ -430,9 +431,13 @@ impl TelemetryEngine {
                 .entry(uname.clone())
                 .or_insert_with(|| UserSessionSummary {
                     user_name: uname,
+                    user_sid: p.user_sid.clone(),
                     session_id: p.session_id,
                     ..Default::default()
                 });
+            if u.user_sid.is_empty() && !p.user_sid.is_empty() {
+                u.user_sid = p.user_sid.clone();
+            }
             u.process_count += 1;
             u.cpu_pct = (u.cpu_pct + p.cpu_pct).min(100.0);
             u.mem_bytes = u.mem_bytes.saturating_add(p.mem_private_ws);
@@ -462,6 +467,11 @@ impl TelemetryEngine {
 
         let mut users: Vec<UserSessionSummary> = users_map.into_values().collect();
         users.sort_by(|a, b| b.mem_bytes.cmp(&a.mem_bytes));
+        for u in &users {
+            self.procs
+                .icon_cache
+                .ensure_user_avatar(&u.user_name, &u.user_sid);
+        }
         self.snapshot.users = users;
     }
 }

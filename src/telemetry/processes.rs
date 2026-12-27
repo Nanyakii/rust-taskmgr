@@ -8,7 +8,7 @@ use crate::config::ProcessRule;
 use crate::telemetry::gpu::PidGpuUsage;
 pub use crate::telemetry::icons::IconCache;
 use crate::telemetry::icons::PathResolver;
-use crate::win_util::{close_handle_safe, from_wide_slice, to_wide};
+use crate::win_util::{close_handle_safe, from_wide_slice, sid_ptr_to_string, to_wide};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -145,6 +145,7 @@ pub struct ProcessEntry {
     pub display_name: String,   // e.g. "Antigravity", "Explorador de Arquivos"
     pub exe_path: String,
     pub user_name: String,
+    pub user_sid: String,
     pub threads: u32,
     pub handles: u32,
     pub base_priority: i32,
@@ -221,6 +222,7 @@ struct PidMeta {
     exe_path: String,
     display_name: String,
     user_name: String,
+    user_sid: String,
     icon_key: String,
     priority_class: u32,
     efficiency_mode: bool,
@@ -607,12 +609,13 @@ impl ProcessCollector {
                     }
                 }
 
-                let (exe_path, display_name, user_name, icon_key, priority_class, efficiency_mode, is_frozen) =
+                let (exe_path, display_name, user_name, user_sid, icon_key, priority_class, efficiency_mode, is_frozen) =
                     if let Some(m) = self.meta_cache.get(&pid) {
                         (
                             m.exe_path.clone(),
                             m.display_name.clone(),
                             m.user_name.clone(),
+                            m.user_sid.clone(),
                             m.icon_key.clone(),
                             m.priority_class,
                             m.efficiency_mode,
@@ -622,6 +625,7 @@ impl ProcessCollector {
                         (
                             String::new(),
                             friendly_fallback_name(pid, &exe_name),
+                            String::new(),
                             String::new(),
                             IconCache::DEFAULT_SYSTEM_KEY.to_string(),
                             NORMAL_PRIORITY_CLASS,
@@ -656,6 +660,7 @@ impl ProcessCollector {
                     display_name,
                     exe_path,
                     user_name,
+                    user_sid,
                     threads: spi.number_of_threads,
                     handles: spi.handle_count,
                     base_priority: spi.base_priority,
@@ -696,6 +701,7 @@ impl ProcessCollector {
     fn inspect_pid_meta(&mut self, pid: u32, create_time: i64, exe_name: &str) -> PidMeta {
         let mut exe_path = String::new();
         let mut user_name = String::new();
+        let mut user_sid = String::new();
         let mut priority_class = NORMAL_PRIORITY_CLASS;
         let mut efficiency_mode = false;
         let mut is_frozen = false;
@@ -716,7 +722,9 @@ impl ProcessCollector {
                 }
                 efficiency_mode = query_handle_eco_qos(h) || priority_class == IDLE_PRIORITY_CLASS;
                 is_frozen = query_handle_frozen(h);
-                user_name = query_process_username(h);
+                let (uname, usid) = query_process_username(h);
+                user_name = uname;
+                user_sid = usid;
                 let (pkg, au) = self.icon_cache.query_package_identity(h);
                 pkg_full_name = pkg;
                 aumid = au;
@@ -794,6 +802,7 @@ impl ProcessCollector {
             exe_path,
             display_name,
             user_name,
+            user_sid,
             icon_key,
             priority_class,
             efficiency_mode,
@@ -890,21 +899,23 @@ fn query_priority_eco_frozen(pid: u32) -> (u32, bool, bool) {
     }
 }
 
-fn query_process_username(hproc: HANDLE) -> String {
+fn query_process_username(hproc: HANDLE) -> (String, String) {
     unsafe {
         let mut htok: HANDLE = null_mut();
         if OpenProcessToken(hproc, TOKEN_QUERY, &mut htok) == 0 || htok.is_null() {
-            return String::new();
+            return (String::new(), String::new());
         }
         let mut needed = 0u32;
         GetTokenInformation(htok, TokenUser, null_mut(), 0, &mut needed);
-        let mut out = String::new();
+        let mut out_name = String::new();
+        let mut out_sid = String::new();
         if needed > 0 && needed < 4096 {
             let mut buf = vec![0u8; needed as usize];
             if GetTokenInformation(htok, TokenUser, buf.as_mut_ptr() as *mut _, needed, &mut needed)
                 != 0
             {
                 let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+                out_sid = sid_ptr_to_string(tu.User.Sid as *mut c_void);
                 let mut name = [0u16; 128];
                 let mut dom = [0u16; 128];
                 let mut nlen = name.len() as u32;
@@ -920,12 +931,12 @@ fn query_process_username(hproc: HANDLE) -> String {
                     &mut use_kind,
                 ) != 0
                 {
-                    out = String::from_utf16_lossy(&name[..nlen as usize]);
+                    out_name = String::from_utf16_lossy(&name[..nlen as usize]);
                 }
             }
         }
         close_handle_safe(htok);
-        out
+        (out_name, out_sid)
     }
 }
 

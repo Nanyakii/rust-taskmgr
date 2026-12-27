@@ -793,6 +793,65 @@ pub fn open_native_taskmgr_once_direct() -> Result<(), String> {
     }
 }
 
+/// Generates the crisp 32x32 procedural Windows 11 Task Manager monitor+pulse BGRA pixel buffer.
+pub fn render_app_icon_bgra() -> Vec<u32> {
+    const W: usize = 32;
+    const H: usize = 32;
+    let mut px = vec![0u32; W * H];
+
+    // Draw sleek Windows 11 Task Manager blue monitor tile with white/cyan pulse waveform
+    for y in 4..28usize {
+        for x in 2..30usize {
+            // Rounded corners check
+            let corner = (x < 5 && y < 7)
+                || (x > 26 && y < 7)
+                || (x < 5 && y > 24)
+                || (x > 26 && y > 24);
+            if corner {
+                continue;
+            }
+            let t = (y - 4) as f32 / 24.0;
+            let (r, g, b) = if y < 9 {
+                (22u8, 88u8, 168u8) // top title strip
+            } else {
+                let r = (18.0 + t * 24.0) as u8;
+                let g = (118.0 + t * 72.0) as u8;
+                let b = (210.0 + t * 35.0) as u8;
+                (r, g, b)
+            };
+            px[y * W + x] = 0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+        }
+    }
+    // Pulse polyline
+    let pts: [(i32, i32); 9] = [
+        (4, 21),
+        (9, 21),
+        (12, 13),
+        (15, 23),
+        (18, 11),
+        (21, 20),
+        (24, 17),
+        (27, 21),
+        (29, 21),
+    ];
+    for win in pts.windows(2) {
+        let (x0, y0) = win[0];
+        let (x1, y1) = win[1];
+        let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+        for s in 0..=steps {
+            let x = x0 + (x1 - x0) * s / steps;
+            let y = y0 + (y1 - y0) * s / steps;
+            for dy in -1..=1 {
+                let yy = y + dy;
+                if (4..28).contains(&yy) && (2..30).contains(&x) {
+                    px[(yy as usize) * W + (x as usize)] = 0xFFFF_FFFF;
+                }
+            }
+        }
+    }
+    px
+}
+
 /// Creates a crisp 32x32 procedural Windows 11 Task Manager monitor+pulse `HICON`.
 pub fn create_app_icon() -> HICON {
     const W: i32 = 32;
@@ -820,59 +879,8 @@ pub fn create_app_icon() -> HICON {
             return null_mut();
         }
         let px = std::slice::from_raw_parts_mut(bits as *mut u32, (W * H) as usize);
-        px.fill(0);
-
-        // Draw sleek Windows 11 Task Manager blue monitor tile with white/cyan pulse waveform
-        for y in 4..28 {
-            for x in 2..30 {
-                // Rounded corners check
-                let corner = (x < 5 && y < 7)
-                    || (x > 26 && y < 7)
-                    || (x < 5 && y > 24)
-                    || (x > 26 && y > 24);
-                if corner {
-                    continue;
-                }
-                let t = (y - 4) as f32 / 24.0;
-                let (r, g, b) = if y < 9 {
-                    (22u8, 88u8, 168u8) // top title strip
-                } else {
-                    let r = (18.0 + t * 24.0) as u8;
-                    let g = (118.0 + t * 72.0) as u8;
-                    let b = (210.0 + t * 35.0) as u8;
-                    (r, g, b)
-                };
-                px[(y * W + x) as usize] =
-                    0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-            }
-        }
-        // Pulse polyline
-        let pts: [(i32, i32); 9] = [
-            (4, 21),
-            (9, 21),
-            (12, 13),
-            (15, 23),
-            (18, 11),
-            (21, 20),
-            (24, 17),
-            (27, 21),
-            (29, 21),
-        ];
-        for win in pts.windows(2) {
-            let (x0, y0) = win[0];
-            let (x1, y1) = win[1];
-            let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
-            for s in 0..=steps {
-                let x = x0 + (x1 - x0) * s / steps;
-                let y = y0 + (y1 - y0) * s / steps;
-                for dy in -1..=1 {
-                    let yy = y + dy;
-                    if (4..28).contains(&yy) && (2..30).contains(&x) {
-                        px[(yy * W + x) as usize] = 0xFFFF_FFFF;
-                    }
-                }
-            }
-        }
+        let icon_px = render_app_icon_bgra();
+        px.copy_from_slice(&icon_px);
 
         let mask_bits = [0u8; 128];
         let hbm_mask = CreateBitmap(W, H, 1, 1, mask_bits.as_ptr() as *const _);
@@ -889,6 +897,97 @@ pub fn create_app_icon() -> HICON {
             DeleteObject(hbm_mask as _);
         }
         icon
+    }
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn ConvertSidToStringSidW(sid: *mut std::ffi::c_void, string_sid: *mut *mut u16) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LocalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+}
+
+/// Converts a raw Win32 SID pointer to its `S-1-...` string form.
+pub fn sid_ptr_to_string(sid: *mut std::ffi::c_void) -> String {
+    if sid.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut wstr: *mut u16 = null_mut();
+        if ConvertSidToStringSidW(sid, &mut wstr) == 0 || wstr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while len < 256 && *wstr.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(wstr, len));
+        LocalFree(wstr as *mut std::ffi::c_void);
+        s
+    }
+}
+
+/// Resolves the active Windows Desktop folder (honoring Explorer User Shell Folders).
+pub fn desktop_dir() -> std::path::PathBuf {
+    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders");
+    let vname = to_wide("Desktop");
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) == 0 {
+            let mut buf = [0u16; 520];
+            let mut reg_type: u32 = 0;
+            let mut byte_len = (buf.len() * 2) as u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                vname.as_ptr(),
+                null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut byte_len,
+            );
+            RegCloseKey(hkey);
+            if rc == 0 && (reg_type == REG_SZ || reg_type == 2) && byte_len >= 2 {
+                let chars = (byte_len as usize / 2).min(buf.len());
+                let raw = from_wide_slice(&buf[..chars]).trim().to_string();
+                if !raw.is_empty() {
+                    let expanded = if raw
+                        .get(..13)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("%USERPROFILE%"))
+                    {
+                        if let Ok(up) = std::env::var("USERPROFILE") {
+                            format!("{}{}", up.trim_end_matches('\\'), &raw[13..])
+                        } else {
+                            raw
+                        }
+                    } else {
+                        raw
+                    };
+                    let pb = std::path::PathBuf::from(&expanded);
+                    if pb.is_dir() || pb.parent().is_some_and(|p| p.is_dir()) {
+                        return pb;
+                    }
+                }
+            }
+        }
+    }
+    std::env::var_os("USERPROFILE")
+        .map(|u| std::path::PathBuf::from(u).join("Desktop"))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// Opens a text log file directly in Windows Notepad (`notepad.exe`).
+pub fn open_in_notepad(hwnd: HWND, file_path: &str) {
+    if file_path.is_empty() {
+        return;
+    }
+    let verb = to_wide("open");
+    let prog = to_wide("notepad.exe");
+    let args = to_wide(&format!("\"{}\"", file_path));
+    unsafe {
+        ShellExecuteW(hwnd, verb.as_ptr(), prog.as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL);
     }
 }
 

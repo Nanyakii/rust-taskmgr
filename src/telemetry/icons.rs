@@ -7,11 +7,11 @@
 //! - Official Windows 11 default exe icon for kernel/imageless system processes
 //! - Content-deduplicated bounded LRU `IconCache` (< 640 KB hard ceiling)
 
-use crate::win_util::{from_wide_slice, to_wide};
+use crate::win_util::{close_handle_safe, from_wide_slice, render_app_icon_bgra, sid_ptr_to_string, to_wide};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
+use std::ptr::{null_mut};
 use std::time::{Duration, Instant};
 use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
 use windows_sys::Win32::Foundation::{GetLastError, HANDLE, SIZE, UNICODE_STRING};
@@ -19,11 +19,16 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
+use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows_sys::Win32::Storage::FileSystem::{
     GetLogicalDrives, QueryDosDeviceW, FILE_ATTRIBUTE_NORMAL,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{
     SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
 };
@@ -343,14 +348,21 @@ pub struct IconCache {
     pkg_apis: PackageApis,
     generic_exe_hash: Option<u64>,
     system_root: String,
+    self_exe_lower: String,
+    user_avatars: HashMap<String, Option<Vec<u32>>>,
 }
 
 impl IconCache {
     pub const SIZE: usize = 32;
+    pub const AVATAR_SIZE: usize = 64;
     const MAX_UNIQUE_ICONS: usize = 160;
     pub const DEFAULT_SYSTEM_KEY: &'static str = "__win11_default_exe__";
 
     pub fn new() -> Self {
+        let self_exe_lower = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
         Self {
             key_to_id: HashMap::with_capacity(128),
             id_to_pixels: HashMap::with_capacity(64),
@@ -361,6 +373,8 @@ impl IconCache {
             pkg_apis: PackageApis::load(),
             generic_exe_hash: None,
             system_root: std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string()),
+            self_exe_lower,
+            user_avatars: HashMap::with_capacity(8),
         }
     }
 
@@ -460,8 +474,8 @@ impl IconCache {
         query_shell_app_display_name(aumid)
     }
 
-    /// Ensures the best authentic icon is cached for a process (UWP/Store/Packaged, Defender shield,
-    /// embedded Win32 exe icon, or official Windows 11 system executable icon).
+    /// Ensures the best authentic icon is cached for a process (Self, UWP/Store/Packaged,
+    /// Defender shield, embedded Win32 exe icon, companion/parent exe icon, or Win11 default).
     pub fn ensure_process_icon(
         &mut self,
         exe_name: &str,
@@ -473,6 +487,19 @@ impl IconCache {
         // (keeps pre-ShowWindow startup completely free of shell32 initialization latency!)
         if self.generic_exe_hash.is_none() {
             self.ensure_default_exe_icon();
+        }
+
+        // 0. Our own process has no embedded PE `.ico` resource -> render our authentic blue pulse icon!
+        if exe_name.eq_ignore_ascii_case("gerenciadordetarefas.exe")
+            || (!exe_path.is_empty()
+                && !self.self_exe_lower.is_empty()
+                && exe_path.eq_ignore_ascii_case(&self.self_exe_lower))
+        {
+            let self_key = "special:self".to_string();
+            if self.key_to_id.contains_key(&self_key) {
+                return self_key;
+            }
+            return self.insert_pixels(self_key, render_app_icon_bgra());
         }
 
         // Compute a stable cache key
@@ -550,6 +577,15 @@ impl IconCache {
             }
         }
 
+        // 4b. Companion / parent GUI executable icon fallback for headless daemons & helpers
+        //     (e.g. tailscaled.exe -> tailscale-ipn.exe, steamservice.exe -> steam.exe,
+        //     language_server.exe -> Antigravity.exe, wallpaperservice64.exe -> wallpaper64.exe).
+        if !exe_path.is_empty() && !is_generic_host_exe(exe_name) {
+            if let Some(px) = self.find_companion_exe_icon(exe_name, exe_path) {
+                return self.insert_pixels(cache_key, px);
+            }
+        }
+
         // 5. Fallback to SHGetFileInfoW(SHGFI_LARGEICON) for authentic Windows 11 executable icon
         if !exe_path.is_empty() {
             if let Some(px) = extract_shell_file_icon_bgra(exe_path) {
@@ -564,6 +600,418 @@ impl IconCache {
         }
         Self::DEFAULT_SYSTEM_KEY.to_string()
     }
+
+    pub fn get_user_avatar(&self, user_name: &str, user_sid: &str) -> Option<&[u32]> {
+        let key = avatar_cache_key(user_name, user_sid);
+        self.user_avatars.get(&key)?.as_deref()
+    }
+
+    /// Resolves and caches the circular 64x64 Microsoft/Windows account profile picture for a user.
+    pub fn ensure_user_avatar(&mut self, user_name: &str, user_sid: &str) {
+        let key = avatar_cache_key(user_name, user_sid);
+        if self.user_avatars.contains_key(&key) {
+            return;
+        }
+        let u_low = user_name.trim().to_ascii_lowercase();
+        if u_low.is_empty()
+            || matches!(
+                u_low.as_str(),
+                "sistema" | "system" | "local service" | "network service" | "serviço local" | "serviço de rede"
+            )
+            || u_low.starts_with("sessão ")
+            || u_low.starts_with("dwm-")
+            || u_low.starts_with("umfd-")
+        {
+            self.user_avatars.insert(key, None);
+            return;
+        }
+
+        let sid = if !user_sid.is_empty() {
+            user_sid.to_string()
+        } else if std::env::var("USERNAME").is_ok_and(|u| u.eq_ignore_ascii_case(user_name)) {
+            current_user_sid()
+        } else {
+            String::new()
+        };
+        if sid.is_empty() {
+            self.user_avatars.insert(key, None);
+            return;
+        }
+
+        let decoded = find_account_picture_path(&sid).and_then(|path| {
+            let mut px = extract_image_file_gdiplus_bgra(&path, Self::AVATAR_SIZE)
+                .or_else(|| extract_shell_item_image_bgra_sized(&path.to_string_lossy(), false, Self::AVATAR_SIZE))?;
+            for p in &mut px {
+                *p |= 0xFF00_0000;
+            }
+            Some(px)
+        });
+        self.user_avatars.insert(key, decoded);
+    }
+
+    fn find_companion_exe_icon(&self, exe_name: &str, exe_path: &str) -> Option<Vec<u32>> {
+        let self_path_low = exe_path.to_ascii_lowercase();
+        let exe_stem_low = Path::new(exe_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(exe_name)
+            .to_ascii_lowercase();
+
+        let mut cur_dir = Path::new(exe_path).parent();
+        for depth in 0..=3usize {
+            let dir = cur_dir?;
+            if is_shared_root_dir(dir, &self.system_root) {
+                break;
+            }
+            let dir_name_alnum: String = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .flat_map(|c| c.to_lowercase())
+                .collect();
+
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                let mut candidates: Vec<(i32, PathBuf)> = Vec::new();
+                for ent in entries.take(48).flatten() {
+                    let path = ent.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let is_exe = path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                    if !is_exe {
+                        continue;
+                    }
+                    let cand_str = path.to_string_lossy();
+                    if cand_str.eq_ignore_ascii_case(&self_path_low) {
+                        continue;
+                    }
+                    let cand_stem_low = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if [
+                        "unins",
+                        "uninstall",
+                        "crashpad",
+                        "crashreporter",
+                        "vc_redist",
+                        "vcredist",
+                        "dxsetup",
+                        "dotnetfx",
+                    ]
+                    .iter()
+                    .any(|bad| cand_stem_low.contains(bad))
+                    {
+                        continue;
+                    }
+
+                    let cand_stem_alnum: String = cand_stem_low
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .collect();
+
+                    let mut score = 0i32;
+                    let plen = common_ascii_prefix_len(&exe_stem_low, &cand_stem_low);
+                    if plen >= 4 {
+                        score += 100 + (plen.min(16) as i32) * 2;
+                    } else if cand_stem_low.len() >= 4
+                        && (exe_stem_low.contains(&cand_stem_low) || cand_stem_low.contains(&exe_stem_low))
+                    {
+                        score += 70;
+                    }
+
+                    if !dir_name_alnum.is_empty() && cand_stem_alnum == dir_name_alnum {
+                        score += 85;
+                    } else if dir_name_alnum.len() >= 4
+                        && (cand_stem_alnum.starts_with(&dir_name_alnum)
+                            || dir_name_alnum.starts_with(&cand_stem_alnum))
+                    {
+                        score += 45;
+                    }
+
+                    if depth > 0 && score < 45 {
+                        continue;
+                    }
+                    if depth == 0 {
+                        score += 25;
+                    }
+                    if ["gui", "ipn", "ui", "app", "client", "tray", "desktop"]
+                        .iter()
+                        .any(|g| cand_stem_low.contains(g))
+                    {
+                        score += 10;
+                    }
+                    if [
+                        "svc", "service", "daemon", "server", "cli", "helper", "agent", "broker",
+                        "worker", "host", "proxy", "cmd", "tool", "console", "update", "updater",
+                        "setup", "elevat", "squirrel",
+                    ]
+                    .iter()
+                    .any(|b| cand_stem_low.contains(b))
+                    {
+                        score -= 45;
+                    }
+
+                    candidates.push((score, path));
+                }
+
+                candidates.sort_by(|a, b| b.0.cmp(&a.0));
+                for (_, cand_path) in candidates {
+                    let cand_str = cand_path.to_string_lossy();
+                    if let Some(px) = extract_embedded_exe_icon_bgra(&cand_str) {
+                        if !self.is_generic_pixels(&px) {
+                            return Some(px);
+                        }
+                    }
+                }
+            }
+
+            if depth == 0 {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    let mut ico_candidates: Vec<(i32, PathBuf)> = Vec::new();
+                    for ent in entries.take(24).flatten() {
+                        let path = ent.path();
+                        let is_ico = path.is_file()
+                            && path
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("ico"));
+                        if is_ico {
+                            let fname = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            let prio = if fname == "app.ico" || fname == "icon.ico" { 10 } else { 0 };
+                            ico_candidates.push((prio, path));
+                        }
+                    }
+                    ico_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (_, ico_path) in ico_candidates {
+                        let ico_str = ico_path.to_string_lossy();
+                        if let Some(px) = extract_embedded_exe_icon_bgra(&ico_str)
+                            .or_else(|| extract_shell_file_icon_bgra(&ico_str))
+                        {
+                            if !self.is_generic_pixels(&px) {
+                                return Some(px);
+                            }
+                        }
+                    }
+                }
+            }
+
+            cur_dir = dir.parent();
+        }
+        None
+    }
+}
+
+fn avatar_cache_key(user_name: &str, user_sid: &str) -> String {
+    if !user_sid.is_empty() {
+        user_sid.to_ascii_lowercase()
+    } else {
+        user_name.to_ascii_lowercase()
+    }
+}
+
+fn common_ascii_prefix_len(a: &str, b: &str) -> usize {
+    a.bytes()
+        .zip(b.bytes())
+        .take_while(|(x, y)| x.to_ascii_lowercase() == y.to_ascii_lowercase())
+        .count()
+}
+
+fn is_generic_host_exe(exe_name: &str) -> bool {
+    let l = exe_name.to_ascii_lowercase();
+    matches!(
+        l.as_str(),
+        "svchost.exe"
+            | "conhost.exe"
+            | "dllhost.exe"
+            | "rundll32.exe"
+            | "runtimebroker.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+            | "msiexec.exe"
+            | "backgroundtaskhost.exe"
+            | "taskhostw.exe"
+            | "sihost.exe"
+            | "dwm.exe"
+            | "csrss.exe"
+            | "lsass.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "services.exe"
+            | "smss.exe"
+            | "audiodg.exe"
+            | "fontdrvhost.exe"
+            | "spoolsv.exe"
+            | "searchindexer.exe"
+            | "searchprotocolhost.exe"
+            | "searchfilterhost.exe"
+            | "dashost.exe"
+            | "wmiprvse.exe"
+            | "trustedinstaller.exe"
+            | "tiworker.exe"
+            | "ctfmon.exe"
+            | "werfault.exe"
+    )
+}
+
+fn is_shared_root_dir(dir: &Path, system_root: &str) -> bool {
+    let s = dir.to_string_lossy().trim_end_matches('\\').to_ascii_lowercase();
+    if s.len() <= 3 || s.starts_with("\\\\?\\globalroot") {
+        return true;
+    }
+    let sys = system_root.trim_end_matches('\\').to_ascii_lowercase();
+    if s == sys
+        || s.starts_with(&format!("{}\\system32", sys))
+        || s.starts_with(&format!("{}\\syswow64", sys))
+        || s.starts_with(&format!("{}\\winsxs", sys))
+        || s == format!("{}\\systemapps", sys)
+    {
+        return true;
+    }
+    if s.ends_with(":\\program files")
+        || s.ends_with(":\\program files (x86)")
+        || s.ends_with(":\\program files\\common files")
+        || s.ends_with(":\\program files (x86)\\common files")
+        || s.ends_with(":\\program files\\windowsapps")
+        || s.ends_with(":\\programdata")
+        || s.ends_with(":\\users")
+    {
+        return true;
+    }
+    // Single-level C:\Users\<username>
+    if let Some(after_users) = s.split(":\\users\\").nth(1) {
+        if !after_users.contains('\\') {
+            return true;
+        }
+    }
+    [
+        "\\appdata",
+        "\\appdata\\local",
+        "\\appdata\\local\\programs",
+        "\\appdata\\local\\temp",
+        "\\appdata\\roaming",
+        "\\downloads",
+        "\\desktop",
+        "\\documents",
+        "\\temp",
+        "\\steamapps\\common",
+        "\\common files",
+    ]
+    .iter()
+    .any(|suf| s.ends_with(suf))
+}
+
+fn current_user_sid() -> String {
+    unsafe {
+        let mut htok: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut htok) == 0 || htok.is_null() {
+            return String::new();
+        }
+        let mut needed = 0u32;
+        GetTokenInformation(htok, TokenUser, null_mut(), 0, &mut needed);
+        let mut out = String::new();
+        if needed > 0 && needed < 4096 {
+            let mut buf = vec![0u8; needed as usize];
+            if GetTokenInformation(htok, TokenUser, buf.as_mut_ptr() as *mut _, needed, &mut needed)
+                != 0
+            {
+                let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+                out = sid_ptr_to_string(tu.User.Sid as *mut c_void);
+            }
+        }
+        close_handle_safe(htok);
+        out
+    }
+}
+
+fn find_account_picture_path(sid: &str) -> Option<PathBuf> {
+    let subkey = to_wide(&format!(
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AccountPicture\\Users\\{}",
+        sid
+    ));
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) == 0 {
+            let mut buf = [0u16; 520];
+            for val_name in [
+                "Image96",
+                "Image192",
+                "Image64",
+                "Image208",
+                "Image240",
+                "Image48",
+                "Image448",
+                "Image40",
+                "Image32",
+            ] {
+                let wval = to_wide(val_name);
+                let mut reg_type: u32 = 0;
+                let mut byte_len = (buf.len() * 2) as u32;
+                let rc = RegQueryValueExW(
+                    hkey,
+                    wval.as_ptr(),
+                    null_mut(),
+                    &mut reg_type,
+                    buf.as_mut_ptr() as *mut u8,
+                    &mut byte_len,
+                );
+                if rc == 0 && reg_type == REG_SZ && byte_len >= 2 {
+                    let chars = (byte_len as usize / 2).min(buf.len());
+                    let s = from_wide_slice(&buf[..chars]);
+                    if !s.is_empty() {
+                        let p = PathBuf::from(&s);
+                        if p.is_file() {
+                            RegCloseKey(hkey);
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+            RegCloseKey(hkey);
+        }
+    }
+
+    let public_dir = std::env::var_os("PUBLIC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\Users\\Public"));
+    let pic_dir = public_dir.join("AccountPictures").join(sid);
+    if let Ok(entries) = std::fs::read_dir(&pic_dir) {
+        let files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        for marker in ["image96", "image192", "image64", "image48", "image40", "image32"] {
+            if let Some(p) = files.iter().find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(marker))
+            }) {
+                return Some(p.clone());
+            }
+        }
+        if let Some(p) = files.into_iter().find(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png"))
+        }) {
+            return Some(p);
+        }
+    }
+    None
 }
 
 fn is_defender_process(exe_name: &str) -> bool {
@@ -609,7 +1057,7 @@ fn extract_embedded_exe_icon_bgra(exe_path: &str) -> Option<Vec<u32>> {
             }
         } else {
             let count = ExtractIconExW(wpath.as_ptr(), -1, null_mut(), null_mut(), 0);
-            if count == 0 {
+            if count == 0 || count == u32::MAX {
                 return None;
             }
             let got = ExtractIconExW(wpath.as_ptr(), 0, &mut hicon, null_mut(), 1);
@@ -667,6 +1115,14 @@ fn extract_generic_exe_icon_bgra() -> Option<Vec<u32>> {
 
 /// Uses `IShellItemImageFactory::GetImage` on `shell:AppsFolder\<AUMID>` or an image file path.
 fn extract_shell_item_image_bgra(parsing_name: &str, prefer_icon_only: bool) -> Option<Vec<u32>> {
+    extract_shell_item_image_bgra_sized(parsing_name, prefer_icon_only, IconCache::SIZE)
+}
+
+fn extract_shell_item_image_bgra_sized(
+    parsing_name: &str,
+    prefer_icon_only: bool,
+    target_size: usize,
+) -> Option<Vec<u32>> {
     let wname = to_wide(parsing_name);
     unsafe {
         let mut factory_ptr: *mut c_void = null_mut();
@@ -685,8 +1141,8 @@ fn extract_shell_item_image_bgra(parsing_name: &str, prefer_icon_only: bool) -> 
             std::mem::transmute(*vtbl.add(3));
 
         let sz = SIZE {
-            cx: IconCache::SIZE as i32,
-            cy: IconCache::SIZE as i32,
+            cx: target_size as i32,
+            cy: target_size as i32,
         };
         let mut hbm: HBITMAP = null_mut();
         let flags_primary = if prefer_icon_only {
@@ -703,10 +1159,76 @@ fn extract_shell_item_image_bgra(parsing_name: &str, prefer_icon_only: bool) -> 
         if hr2 < 0 || hbm.is_null() {
             return None;
         }
-        let px = hbitmap_to_bgra(hbm, null_mut(), true);
+        let px = hbitmap_to_bgra_sized(hbm, null_mut(), true, target_size);
         DeleteObject(hbm as _);
         // Reject completely transparent bitmaps
         px.filter(|v| v.iter().any(|&p| (p >> 24) > 8))
+    }
+}
+
+/// Decodes JPG/PNG/BMP files dynamically via `gdiplus.dll` (works even without Explorer thumbnails).
+fn extract_image_file_gdiplus_bgra(path: &Path, target_size: usize) -> Option<Vec<u32>> {
+    #[repr(C)]
+    struct GdiplusStartupInput {
+        gdiplus_version: u32,
+        debug_event_callback: *const c_void,
+        suppress_background_thread: i32,
+        suppress_external_codecs: i32,
+    }
+    type StartupFn =
+        unsafe extern "system" fn(*mut usize, *const GdiplusStartupInput, *mut c_void) -> i32;
+    type ShutdownFn = unsafe extern "system" fn(usize);
+    type CreateBmpFromFileFn = unsafe extern "system" fn(*const u16, *mut *mut c_void) -> i32;
+    type CreateHbmFromBmpFn =
+        unsafe extern "system" fn(*mut c_void, *mut HBITMAP, u32) -> i32;
+    type DisposeImageFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    let wpath = to_wide(&path.to_string_lossy());
+    unsafe {
+        let dll = to_wide("gdiplus.dll");
+        let mut hmod = GetModuleHandleW(dll.as_ptr());
+        if hmod.is_null() {
+            hmod = LoadLibraryW(dll.as_ptr());
+        }
+        if hmod.is_null() {
+            return None;
+        }
+        let startup: StartupFn =
+            std::mem::transmute(GetProcAddress(hmod, b"GdiplusStartup\0".as_ptr())?);
+        let shutdown: ShutdownFn =
+            std::mem::transmute(GetProcAddress(hmod, b"GdiplusShutdown\0".as_ptr())?);
+        let create_bmp: CreateBmpFromFileFn = std::mem::transmute(
+            GetProcAddress(hmod, b"GdipCreateBitmapFromFile\0".as_ptr())?,
+        );
+        let create_hbm: CreateHbmFromBmpFn = std::mem::transmute(
+            GetProcAddress(hmod, b"GdipCreateHBITMAPFromBitmap\0".as_ptr())?,
+        );
+        let dispose_img: DisposeImageFn =
+            std::mem::transmute(GetProcAddress(hmod, b"GdipDisposeImage\0".as_ptr())?);
+
+        let mut token = 0usize;
+        let input = GdiplusStartupInput {
+            gdiplus_version: 1,
+            debug_event_callback: null_mut(),
+            suppress_background_thread: 0,
+            suppress_external_codecs: 0,
+        };
+        if startup(&mut token, &input, null_mut()) != 0 {
+            return None;
+        }
+
+        let mut gp_img: *mut c_void = null_mut();
+        let mut out: Option<Vec<u32>> = None;
+        if create_bmp(wpath.as_ptr(), &mut gp_img) == 0 && !gp_img.is_null() {
+            let mut hbm: HBITMAP = null_mut();
+            if create_hbm(gp_img, &mut hbm, 0xFF00_0000) == 0 && !hbm.is_null() {
+                out = hbitmap_to_bgra_sized(hbm, null_mut(), false, target_size);
+                DeleteObject(hbm as _);
+            }
+            dispose_img(gp_img);
+        }
+        shutdown(token);
+        out
     }
 }
 
@@ -776,6 +1298,15 @@ unsafe fn hbitmap_to_bgra(
     hbm_mask: HBITMAP,
     premultiplied: bool,
 ) -> Option<Vec<u32>> {
+    hbitmap_to_bgra_sized(hbm_color, hbm_mask, premultiplied, IconCache::SIZE)
+}
+
+unsafe fn hbitmap_to_bgra_sized(
+    hbm_color: HBITMAP,
+    hbm_mask: HBITMAP,
+    premultiplied: bool,
+    target_size: usize,
+) -> Option<Vec<u32>> {
     if hbm_color.is_null() {
         return None;
     }
@@ -788,8 +1319,11 @@ unsafe fn hbitmap_to_bgra(
     {
         return None;
     }
-    let w = bm.bmWidth.clamp(1, 256);
-    let h = bm.bmHeight.abs().clamp(1, 256);
+    if bm.bmWidth <= 0 || bm.bmHeight == 0 || bm.bmWidth > 4096 || bm.bmHeight.abs() > 4096 {
+        return None;
+    }
+    let w = bm.bmWidth;
+    let h = bm.bmHeight.abs();
     let dc = CreateCompatibleDC(null_mut());
     if dc.is_null() {
         return None;
@@ -866,7 +1400,7 @@ unsafe fn hbitmap_to_bgra(
     }
     DeleteDC(dc);
 
-    let sz = IconCache::SIZE;
+    let sz = target_size.max(1);
     if w as usize == sz && h as usize == sz {
         Some(src)
     } else {

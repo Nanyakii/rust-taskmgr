@@ -203,6 +203,10 @@ impl AppConfig {
         base.join("RustTaskMgr").join("config.json")
     }
 
+    pub fn logs_dir() -> PathBuf {
+        crate::win_util::desktop_dir()
+    }
+
     pub fn load() -> Self {
         let p = Self::path();
         if let Ok(text) = std::fs::read_to_string(&p) {

@@ -1,1 +1,1 @@
-Release v0.01 (renumerada para o GitHub) = versao interna original 2.0.1
+Release v0.02 (renumerada para o GitHub) = versao interna original 2.0.3

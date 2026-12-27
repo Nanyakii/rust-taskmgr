@@ -13,7 +13,7 @@ use crate::ui::processes::draw_default_proc_icon;
 use crate::ui::{
     render_scrollbar, ConnFilter, ConnSortCol, DetailsSortCol, UiAction, UiState, IC_CHEVRON_DOWN,
     IC_CHEVRON_UP, IC_DELETE, IC_END_TASK, IC_LEAF, IC_LOCK, IC_PIN, IC_PLAY, IC_REFRESH,
-    IC_RUN_TASK, IC_SHIELD, IC_STOP,
+    IC_RUN_TASK, IC_SHIELD, IC_STOP, IC_USERS,
 };
 use crate::win_util::TaskMgrReplaceStatus;
 
@@ -436,16 +436,57 @@ pub fn render_users_tab(
         .collect();
 
     let body = Rect::new(area.x, body_y + 1, area.w - scroll_w, (area.bottom() - body_y - 1).max(0));
-    let row_h = canvas.dp(34.0);
+    let row_h = canvas.dp(42.0);
     render_scrollbar(canvas, ui, pal, Rect::new(area.right() - scroll_w, body.y, scroll_w, body.h), users.len() as i32 * row_h, body.h);
 
+    let icache = engine.icon_cache();
     let prev = canvas.set_clip(body);
     for (i, u) in users.iter().enumerate() {
         let ry = body.y + i as i32 * row_h - ui.scroll_y;
         if ry + row_h < body.y || ry > body.bottom() {
             continue;
         }
-        canvas.draw_text(&format!("{} (Sessão {})", u.user_name, u.session_id), Rect::new(x_user + canvas.dp(4.0), ry, (w_user - canvas.dp(8.0)).max(20), row_h), pal.text_primary, FontKind::UiSemibold, 12.5, TextAlign::Left);
+        let av_sz = canvas.dp(26.0);
+        let av_r = Rect::new(x_user + canvas.dp(4.0), ry + (row_h - av_sz) / 2, av_sz, av_sz);
+        if let Some(px) = icache.get_user_avatar(&u.user_name, &u.user_sid) {
+            canvas.blit_bgra_circle(av_r, IconCache::AVATAR_SIZE, IconCache::AVATAR_SIZE, px);
+        } else {
+            let u_low = u.user_name.to_ascii_lowercase();
+            let is_system = u_low == "sistema" || u_low.starts_with("sessão ");
+            let bg = if is_system {
+                pal.control_active
+            } else {
+                pal.accent.with_alpha(60)
+            };
+            canvas.fill_circle(
+                av_r.x as f32 + av_r.w as f32 * 0.5,
+                av_r.y as f32 + av_r.h as f32 * 0.5,
+                av_sz as f32 * 0.5,
+                bg,
+            );
+            if u_low == "sistema" {
+                canvas.draw_text(IC_SHIELD, av_r, pal.text_secondary, FontKind::FluentIcon, 12.0, TextAlign::Center);
+            } else if u_low.starts_with("sessão ") || u.user_name.is_empty() {
+                canvas.draw_text(IC_USERS, av_r, pal.text_secondary, FontKind::FluentIcon, 12.0, TextAlign::Center);
+            } else {
+                let ch = u.user_name.chars().next().unwrap_or('U').to_uppercase().to_string();
+                canvas.draw_text(&ch, av_r, pal.text_primary, FontKind::UiSemibold, 12.0, TextAlign::Center);
+            }
+        }
+        let label = if u.user_name == format!("Sessão {}", u.session_id) {
+            format!("Sessão {} (Sistema / protegidos)", u.session_id)
+        } else {
+            format!("{} (Sessão {})", u.user_name, u.session_id)
+        };
+        let label_x = av_r.right() + canvas.dp(10.0);
+        canvas.draw_text(
+            &label,
+            Rect::new(label_x, ry, (w_user - av_sz - canvas.dp(18.0)).max(20), row_h),
+            pal.text_primary,
+            FontKind::UiSemibold,
+            12.5,
+            TextAlign::Left,
+        );
         if show_proc {
             canvas.draw_text(&u.process_count.to_string(), Rect::new(x_proc, ry, w_proc - canvas.dp(6.0), row_h), pal.text_secondary, FontKind::UiRegular, 12.0, TextAlign::Right);
         }

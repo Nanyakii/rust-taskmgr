@@ -9,8 +9,7 @@ use crate::format::{fmt_bytes_human, fmt_ghz, fmt_net_rate_perf, fmt_pct_header}
 use crate::telemetry::TelemetryEngine;
 use crate::theme::{Color, Palette};
 use crate::ui::{
-    draw_mini_taskmgr_icon, UiAction, UiState, IC_CLOSE, IC_MAXIMIZE, IC_MOON, IC_PIN,
-    IC_RUN_TASK, IC_SUN,
+    draw_mini_taskmgr_icon, UiAction, UiState, IC_CLOSE, IC_MAXIMIZE, IC_PIN, IC_RUN_TASK,
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -238,9 +237,6 @@ fn render_dashboard_card(
     rx -= canvas.dp(2.0);
     rx -= bsz;
     draw_widget_icon_btn(canvas, ui, pal, Rect::new(rx, by, bsz, bsz), IC_MAXIMIZE, UiAction::ToggleWidgetMode, Some("Expandir janela completa"));
-    rx -= canvas.dp(2.0);
-    rx -= bsz;
-    draw_widget_icon_btn(canvas, ui, pal, Rect::new(rx, by, bsz, bsz), if pal.is_dark { IC_SUN } else { IC_MOON }, UiAction::ToggleThemeQuick, Some("Alternar tema"));
     rx -= canvas.dp(2.0);
     rx -= bsz;
     draw_widget_icon_btn(canvas, ui, pal, Rect::new(rx, by, bsz, bsz), IC_PIN, UiAction::OpenWidgetMenu, Some("Encaixe / Barra de tarefas"));

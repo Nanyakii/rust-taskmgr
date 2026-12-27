@@ -40,8 +40,6 @@ pub const IC_END_TASK: &str = "\u{F140}";
 pub const IC_LEAF: &str = "\u{EC0A}";
 pub const IC_MORE: &str = "\u{E712}";
 pub const IC_PIN: &str = "\u{E718}";
-pub const IC_SUN: &str = "\u{E706}";
-pub const IC_MOON: &str = "\u{E708}";
 pub const IC_CHEVRON_RIGHT: &str = "\u{E76C}";
 pub const IC_CHEVRON_DOWN: &str = "\u{E70D}";
 pub const IC_CHEVRON_UP: &str = "\u{E70E}";
@@ -99,6 +97,34 @@ impl NavTab {
             NavTab::Details => IC_DETAILS,
             NavTab::Services => IC_SERVICES,
             NavTab::Settings => IC_SETTINGS,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            NavTab::Processes => "processos",
+            NavTab::Performance => "desempenho",
+            NavTab::Connections => "conexoes",
+            NavTab::AppHistory => "historico",
+            NavTab::Startup => "inicializacao",
+            NavTab::Users => "usuarios",
+            NavTab::Details => "detalhes",
+            NavTab::Services => "servicos",
+            NavTab::Settings => "configuracoes",
+        }
+    }
+
+    pub fn short_label_pt(self) -> &'static str {
+        match self {
+            NavTab::Processes => "Processos",
+            NavTab::Performance => "Desempenho",
+            NavTab::Connections => "Conexões",
+            NavTab::AppHistory => "Histórico",
+            NavTab::Startup => "Inicializ.",
+            NavTab::Users => "Usuários",
+            NavTab::Details => "Detalhes",
+            NavTab::Services => "Serviços",
+            NavTab::Settings => "Config.",
         }
     }
 
@@ -175,7 +201,8 @@ pub enum UiAction {
     Minimize,
     MaximizeRestore,
     Close,
-    ToggleThemeQuick,
+    ToggleTabRecording,
+    OpenLastLog,
     ToggleWidgetMode,
     FocusSearch,
     ClearSearch,
@@ -354,6 +381,13 @@ pub struct FileLockDialogState {
     pub checked: bool,
 }
 
+#[derive(Copy, Clone, Debug)]
+pub struct RecordingUiState {
+    pub tab: NavTab,
+    pub started_at: Instant,
+    pub samples: u64,
+}
+
 pub struct UiState {
     pub active_tab: NavTab,
     pub perf_device: PerfDevice,
@@ -398,7 +432,9 @@ pub struct UiState {
     pub note_dialog: NoteDialogState,
     pub confirm_end_dialog: ConfirmEndDialogState,
     pub file_lock_dialog: FileLockDialogState,
+    pub recording: Option<RecordingUiState>,
     pub toast: Option<(String, Instant)>,
+    pub toast_action: Option<UiAction>,
     pub caret_visible: bool,
 }
 
@@ -448,7 +484,9 @@ impl Default for UiState {
             note_dialog: NoteDialogState::default(),
             confirm_end_dialog: ConfirmEndDialogState::default(),
             file_lock_dialog: FileLockDialogState::default(),
+            recording: None,
             toast: None,
+            toast_action: None,
             caret_visible: true,
         }
     }
@@ -464,6 +502,12 @@ impl UiState {
     }
     pub fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
+        self.toast_action = None;
+    }
+
+    pub fn show_toast_action(&mut self, msg: impl Into<String>, action: UiAction) {
+        self.toast = Some((msg.into(), Instant::now()));
+        self.toast_action = Some(action);
     }
 
     pub fn add_hit(&mut self, rect: Rect, action: UiAction, tooltip: Option<&'static str>) {
@@ -599,9 +643,11 @@ pub fn render_frame(
     canvas.restore_clip(prev_clip);
 
     // Toast notification pill at bottom center
+    let toast_ttl = if ui.toast_action.is_some() { 6.0 } else { 3.4 };
     if let Some((ref msg, when)) = ui.toast {
-        if when.elapsed().as_secs_f32() < 3.4 {
-            render_toast(canvas, pal, msg, content_rect);
+        if when.elapsed().as_secs_f32() < toast_ttl {
+            let msg_owned = msg.clone();
+            render_toast(canvas, ui, pal, &msg_owned, content_rect);
         }
     }
 
@@ -638,10 +684,42 @@ fn render_titlebar(canvas: &mut Canvas, ui: &mut UiState, cfg: &AppConfig, pal: 
     let min_r = Rect::new(right_x - btn_w * 3, r.y, btn_w, cap_h);
     ui.max_btn_rect = max_r;
 
-    // Quick Widget/Pin button & Quick Dark/Light theme toggle right next to caption buttons
+    // Quick Widget/Pin button & Per-tab Log Recorder pill right next to caption buttons
+    let _ = cfg;
     let tool_w = canvas.dp(36.0);
-    let theme_r = Rect::new(min_r.x - tool_w - canvas.dp(2.0), r.y + canvas.dp(5.0), tool_w, cap_h - canvas.dp(10.0));
-    let widget_r = Rect::new(theme_r.x - tool_w - canvas.dp(4.0), r.y + canvas.dp(5.0), tool_w, cap_h - canvas.dp(10.0));
+    let widget_r = Rect::new(min_r.x - tool_w - canvas.dp(4.0), r.y + canvas.dp(5.0), tool_w, cap_h - canvas.dp(10.0));
+
+    let show_rec = ui.recording.is_some() || ui.active_tab != NavTab::Settings;
+    let mut right_anchor = widget_r.x;
+    let mut rec_draw: Option<(Rect, Option<String>)> = None;
+    if show_rec {
+        let rec_h = canvas.dp(28.0).min(cap_h - canvas.dp(10.0));
+        let rec_y = r.y + (cap_h - rec_h) / 2;
+        let compact_rec = r.w < canvas.dp(820.0);
+        if let Some(rec) = ui.recording {
+            let secs = rec.started_at.elapsed().as_secs();
+            let time_str = format!("{:02}:{:02}", secs / 60, secs % 60);
+            let label = if rec.tab == ui.active_tab {
+                format!("Parar {}", time_str)
+            } else {
+                format!("Parar ({}) {}", rec.tab.short_label_pt(), time_str)
+            };
+            let rec_w = if compact_rec {
+                canvas.dp(34.0)
+            } else {
+                (canvas.measure_text_width(&label, FontKind::UiSemibold, 11.5) + canvas.dp(28.0))
+                    .clamp(canvas.dp(88.0), canvas.dp(205.0))
+            };
+            let rec_r = Rect::new(widget_r.x - rec_w - canvas.dp(6.0), rec_y, rec_w, rec_h);
+            right_anchor = rec_r.x;
+            rec_draw = Some((rec_r, Some(label)));
+        } else {
+            let rec_w = if compact_rec { canvas.dp(34.0) } else { canvas.dp(98.0) };
+            let rec_r = Rect::new(widget_r.x - rec_w - canvas.dp(6.0), rec_y, rec_w, rec_h);
+            right_anchor = rec_r.x;
+            rec_draw = Some((rec_r, None));
+        }
+    }
 
     // Left App Icon + "Gerenciador de Tarefas"
     let icon_sz = canvas.dp(16.0);
@@ -658,13 +736,13 @@ fn render_titlebar(canvas: &mut Canvas, ui: &mut UiState, cfg: &AppConfig, pal: 
         icon_x + icon_sz + canvas.dp(10.0)
     };
 
-    // Centered Responsive Search Bar (EXACTLY matching Image 2!)
-    let avail_w = (widget_r.x - title_right - canvas.dp(24.0)).max(0);
+    // Centered Responsive Search Bar (bounded against Gravar log / Pin)
+    let avail_w = (right_anchor - title_right - canvas.dp(24.0)).max(0);
     if avail_w >= canvas.dp(120.0) {
         let search_w = avail_w.min(canvas.dp(390.0));
         let search_h = canvas.dp(30.0);
         let ideal_x = r.x + (r.w - search_w) / 2;
-        let search_x = ideal_x.clamp(title_right + canvas.dp(8.0), widget_r.x - search_w - canvas.dp(12.0));
+        let search_x = ideal_x.clamp(title_right + canvas.dp(8.0), right_anchor - search_w - canvas.dp(12.0));
         let search_y = r.y + (r.h - search_h) / 2;
         let sr = Rect::new(search_x, search_y, search_w, search_h);
         let focused = ui.focus == TextFocus::Search;
@@ -719,6 +797,49 @@ fn render_titlebar(canvas: &mut Canvas, ui: &mut UiState, cfg: &AppConfig, pal: 
         }
     }
 
+    // Per-tab Log Recorder pill ("Gravar log" / "Parar MM:SS")
+    if let Some((rec_r, active_lbl)) = rec_draw {
+        let r_hov = ui.is_hovered(rec_r);
+        let compact_rec = r.w < canvas.dp(820.0);
+        if let Some(label) = active_lbl {
+            let bg = if r_hov { Color::rgb(218, 56, 40) } else { Color::rgb(196, 43, 28) };
+            canvas.fill_rounded_rect(rec_r, canvas.dpf(4.0), bg);
+            let sq = canvas.dp(7.0).max(5);
+            let sq_r = if compact_rec {
+                let s = canvas.dp(9.0).max(6);
+                Rect::new(rec_r.x + (rec_r.w - s) / 2, rec_r.y + (rec_r.h - s) / 2, s, s)
+            } else {
+                Rect::new(rec_r.x + canvas.dp(10.0), rec_r.y + (rec_r.h - sq) / 2, sq, sq)
+            };
+            canvas.fill_rounded_rect(sq_r, canvas.dpf(1.5), Color::rgb(255, 255, 255));
+            if !compact_rec {
+                let tr = Rect::new(sq_r.right() + canvas.dp(7.0), rec_r.y, (rec_r.right() - sq_r.right() - canvas.dp(12.0)).max(10), rec_r.h);
+                canvas.draw_text(&label, tr, Color::rgb(255, 255, 255), FontKind::UiSemibold, 11.5, TextAlign::Left);
+            }
+            ui.add_hit(rec_r, UiAction::ToggleTabRecording, Some("Parar gravação e salvar log da aba"));
+        } else {
+            let bg = if r_hov { pal.control_hover } else { pal.control_bg };
+            canvas.fill_rounded_rect(rec_r, canvas.dpf(4.0), bg);
+            canvas.stroke_rounded_rect(rec_r, canvas.dpf(4.0), 1.0, pal.border);
+            let red = Color::rgb(228, 66, 52);
+            if compact_rec {
+                canvas.fill_circle(
+                    rec_r.x as f32 + rec_r.w as f32 * 0.5,
+                    rec_r.y as f32 + rec_r.h as f32 * 0.5,
+                    canvas.dpf(4.5),
+                    red,
+                );
+            } else {
+                let dot_x = rec_r.x as f32 + canvas.dpf(13.0);
+                let dot_y = rec_r.y as f32 + rec_r.h as f32 * 0.5;
+                canvas.fill_circle(dot_x, dot_y, canvas.dpf(4.0), red);
+                let tr = Rect::new(rec_r.x + canvas.dp(23.0), rec_r.y, (rec_r.w - canvas.dp(27.0)).max(10), rec_r.h);
+                canvas.draw_text("Gravar log", tr, pal.text_primary, FontKind::UiRegular, 11.5, TextAlign::Left);
+            }
+            ui.add_hit(rec_r, UiAction::ToggleTabRecording, Some("Gravar log da aba atual (clique para iniciar/parar)"));
+        }
+    }
+
     // Widget/Pin quick button
     let w_hov = ui.is_hovered(widget_r);
     if w_hov {
@@ -733,23 +854,6 @@ fn render_titlebar(canvas: &mut Canvas, ui: &mut UiState, cfg: &AppConfig, pal: 
         TextAlign::Center,
     );
     ui.add_hit(widget_r, UiAction::ToggleWidgetMode, Some("Widget flutuante / Fixar na barra de tarefas (Ctrl+W)"));
-
-    // Theme quick toggle button
-    let t_hov = ui.is_hovered(theme_r);
-    if t_hov {
-        canvas.fill_rounded_rect(theme_r, canvas.dpf(4.0), pal.control_hover);
-    }
-    let theme_ico = if pal.is_dark { IC_SUN } else { IC_MOON };
-    canvas.draw_text(
-        theme_ico,
-        theme_r,
-        if t_hov { pal.text_primary } else { pal.text_secondary },
-        FontKind::FluentIcon,
-        13.0,
-        TextAlign::Center,
-    );
-    let _ = cfg;
-    ui.add_hit(theme_r, UiAction::ToggleThemeQuick, Some("Alternar modo escuro / claro"));
 
     // Caption buttons (Min, Max/Restore, Close)
     if ui.is_hovered(min_r) {
@@ -873,6 +977,14 @@ fn draw_nav_item(canvas: &mut Canvas, ui: &mut UiState, pal: &Palette, ir: Rect,
         15.0,
         TextAlign::Center,
     );
+    if ui.recording.as_ref().is_some_and(|rec| rec.tab == tab) {
+        canvas.fill_circle(
+            (ico_box.right() - canvas.dp(7.0)) as f32,
+            (ico_box.y + canvas.dp(7.0)) as f32,
+            canvas.dpf(3.0).max(2.0),
+            Color::rgb(228, 66, 52),
+        );
+    }
     if expanded {
         let lbl = Rect::new(ico_box.right() + canvas.dp(2.0), ir.y, (ir.w - canvas.dp(48.0)).max(0), ir.h);
         canvas.draw_text(
@@ -920,14 +1032,23 @@ pub fn render_scrollbar(canvas: &mut Canvas, ui: &mut UiState, pal: &Palette, tr
     canvas.fill_rounded_rect(thumb, bar_w as f32 * 0.5, col);
 }
 
-fn render_toast(canvas: &mut Canvas, pal: &Palette, msg: &str, area: Rect) {
+fn render_toast(canvas: &mut Canvas, ui: &mut UiState, pal: &Palette, msg: &str, area: Rect) {
     let tw = canvas.measure_text_width(msg, FontKind::UiSemibold, 12.5);
     let w = (tw + canvas.dp(28.0)).min(area.w - canvas.dp(24.0)).max(canvas.dp(120.0));
     let h = canvas.dp(34.0);
     let r = Rect::new(area.x + (area.w - w) / 2, area.bottom() - h - canvas.dp(14.0), w, h);
-    canvas.fill_rounded_rect(r, canvas.dpf(6.0), pal.surface_alt);
+    let actionable = ui.toast_action.is_some();
+    let bg = if actionable && ui.is_hovered(r) {
+        pal.control_hover
+    } else {
+        pal.surface_alt
+    };
+    canvas.fill_rounded_rect(r, canvas.dpf(6.0), bg);
     canvas.stroke_rounded_rect(r, canvas.dpf(6.0), 1.0, pal.accent);
     canvas.draw_text(msg, r.inset(canvas.dp(8.0)), pal.text_primary, FontKind::UiSemibold, 12.0, TextAlign::Center);
+    if let Some(act) = ui.toast_action.clone() {
+        ui.add_hit(r, act, Some("Clique para abrir no Bloco de Notas"));
+    }
 }
 
 fn render_tooltip(canvas: &mut Canvas, ui: &UiState, pal: &Palette, tip: &str) {

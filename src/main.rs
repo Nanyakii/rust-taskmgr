@@ -3,6 +3,7 @@
 mod canvas;
 mod config;
 mod format;
+mod recorder;
 mod telemetry;
 mod theme;
 mod ui;
@@ -10,6 +11,7 @@ mod win_util;
 
 use crate::canvas::Canvas;
 use crate::config::{AppConfig, ProcessRule, RefreshRate, WidgetDock};
+use crate::recorder::TabRecorder;
 use crate::telemetry::connections::{close_tcp_connection, ConnKey};
 use crate::telemetry::filelock::find_file_lockers;
 use crate::telemetry::processes::{
@@ -24,17 +26,17 @@ use crate::telemetry::{SampleOptions, TelemetryEngine};
 use crate::theme::{Palette, ThemeMode};
 use crate::ui::performance::build_perf_summary_text;
 use crate::ui::{
-    render_frame, ConnSortCol, DetailsSortCol, NavTab, PerfDevice, SelectedProcessTarget,
-    TextFocus, UiAction, UiState,
+    render_frame, ConnSortCol, DetailsSortCol, NavTab, PerfDevice, RecordingUiState,
+    SelectedProcessTarget, TextFocus, UiAction, UiState,
 };
 use crate::win_util::{
     apply_win11_dwm, browse_for_any_file, browse_for_executable, copy_to_clipboard,
     create_app_icon, create_user_shortcuts, get_live_widget_rect, install_taskmgr_replacement_direct,
     is_current_process_elevated, is_fullscreen_app_active, is_ifeo_taskmgr_invocation, lparam_point,
-    open_native_taskmgr_once_direct, paste_from_clipboard, query_taskmgr_replace_status,
-    relaunch_self_elevated, restore_taskmgr_replacement_direct, search_process_online,
-    shell_execute_command, system_prefers_dark, to_wide, tray_icon_remove, tray_icon_update,
-    trim_working_set, TaskMgrReplaceStatus, WM_TRAYICON,
+    open_in_notepad, open_native_taskmgr_once_direct, paste_from_clipboard,
+    query_taskmgr_replace_status, relaunch_self_elevated, restore_taskmgr_replacement_direct,
+    search_process_online, shell_execute_command, system_prefers_dark, to_wide, tray_icon_remove,
+    tray_icon_update, trim_working_set, TaskMgrReplaceStatus, WM_TRAYICON,
 };
 use std::ptr::{null, null_mut};
 use std::time::Instant;
@@ -79,7 +81,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
     WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 const TIMER_TELEMETRY: usize = 1;
@@ -90,7 +92,6 @@ const TIMER_STATUS_REFRESH: usize = 4;
 const TRAY_CMD_OPEN: u32 = 1001;
 const TRAY_CMD_WIDGET: u32 = 1002;
 const TRAY_CMD_RUN: u32 = 1003;
-const TRAY_CMD_THEME: u32 = 1004;
 const TRAY_CMD_EXIT: u32 = 1005;
 
 struct App {
@@ -108,6 +109,8 @@ struct App {
     in_mode_switch: bool,
     size_move_start: Option<RECT>,
     status_poll_ticks: u32,
+    recorder: TabRecorder,
+    last_log_path: Option<String>,
 }
 
 unsafe fn menu_add_item(hmenu: HMENU, id: u32, text: &str, checked: bool, enabled: bool) {
@@ -172,7 +175,10 @@ impl App {
     fn reset_telemetry_timer(&self) {
         unsafe {
             KillTimer(self.hwnd, TIMER_TELEMETRY);
-            if self.in_tray {
+            if self.recorder.is_active() {
+                let ms = self.cfg.refresh_rate.interval_ms().unwrap_or(1000);
+                SetTimer(self.hwnd, TIMER_TELEMETRY, ms, None);
+            } else if self.in_tray {
                 if self.cfg.tray_poll_ms > 0 {
                     SetTimer(self.hwnd, TIMER_TELEMETRY, self.cfg.tray_poll_ms, None);
                 }
@@ -213,8 +219,9 @@ impl App {
     }
 
     fn sample_live_now(&mut self, force_gpu: bool) {
+        let rec_tab = self.recorder.active_tab();
         let visible = unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 };
-        if !visible || self.in_tray {
+        if (!visible || self.in_tray) && rec_tab.is_none() {
             self.engine.sample_with(
                 SampleOptions {
                     tray_lightweight: true,
@@ -224,17 +231,27 @@ impl App {
             );
             return;
         }
-        let need_procs = !self.cfg.widget_mode
-            && matches!(
-                self.ui.active_tab,
+        let tab_needs_procs = |t: NavTab| {
+            matches!(
+                t,
                 NavTab::Processes
                     | NavTab::Connections
                     | NavTab::AppHistory
                     | NavTab::Users
                     | NavTab::Details
+            )
+        };
+        let need_procs = (!self.cfg.widget_mode && tab_needs_procs(self.ui.active_tab))
+            || rec_tab.is_some_and(tab_needs_procs);
+        let need_conns = (!self.cfg.widget_mode && self.ui.active_tab == NavTab::Connections)
+            || rec_tab == Some(NavTab::Connections);
+        let poll_gpu = force_gpu
+            || self.cfg.widget_mode
+            || self.ui.active_tab == NavTab::Performance
+            || matches!(
+                rec_tab,
+                Some(NavTab::Performance | NavTab::Processes | NavTab::Details)
             );
-        let need_conns = !self.cfg.widget_mode && self.ui.active_tab == NavTab::Connections;
-        let poll_gpu = force_gpu || self.cfg.widget_mode || self.ui.active_tab == NavTab::Performance;
         self.engine.sample_with(
             SampleOptions {
                 include_processes: need_procs,
@@ -306,7 +323,7 @@ impl App {
                 if IsZoomed(self.hwnd) != 0 {
                     ShowWindow(self.hwnd, SW_RESTORE);
                 }
-                let style = (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN) as isize;
+                let style = (WS_POPUP | WS_CLIPCHILDREN) as isize;
                 let ex_style = (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED) as isize;
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex_style);
@@ -323,6 +340,7 @@ impl App {
                     self.cfg.widget_y,
                     dpi,
                 );
+                self.apply_dwm();
                 SetWindowPos(
                     self.hwnd,
                     HWND_TOPMOST,
@@ -332,12 +350,11 @@ impl App {
                     dr.h,
                     SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE,
                 );
-                self.apply_dwm();
                 self.canvas.ensure_size(dr.w, dr.h);
                 self.engine.release_transient_caches();
                 trim_working_set();
             } else {
-                let style = (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN) as isize;
+                let style = (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN) as isize;
                 let ex_style = (WS_EX_APPWINDOW
                     | if self.cfg.always_on_top { WS_EX_TOPMOST } else { 0 })
                     as isize;
@@ -349,8 +366,8 @@ impl App {
                 let x = self.cfg.window_x.unwrap_or(100);
                 let y = self.cfg.window_y.unwrap_or(80);
                 let z = if self.cfg.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
-                SetWindowPos(self.hwnd, z, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
                 self.apply_dwm();
+                SetWindowPos(self.hwnd, z, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
                 SetForegroundWindow(self.hwnd);
                 self.sample_live_now(self.ui.active_tab == NavTab::Performance);
             }
@@ -473,11 +490,11 @@ impl App {
             (5, UiAction::SetRefreshRate(RefreshRate::Normal)),
             (6, UiAction::SetRefreshRate(RefreshRate::Low)),
             (7, UiAction::SetRefreshRate(RefreshRate::Paused)),
-            (8, UiAction::ToggleThemeQuick),
             (9, UiAction::OpenResourceMonitor),
             (10, UiAction::SelectTab(NavTab::Settings)),
             (11, UiAction::OpenFileLockFinder),
             (12, UiAction::ToggleInspector),
+            (13, UiAction::OpenLastLog),
         ];
         let cmd = unsafe {
             let hmenu = CreatePopupMenu();
@@ -499,13 +516,7 @@ impl App {
             }
             menu_add_sep(hmenu);
             menu_add_item(hmenu, 11, "Quem está travando este arquivo?...", false, true);
-            menu_add_item(
-                hmenu,
-                8,
-                if self.is_dark() { "Alternar para Modo Claro\tCtrl+D" } else { "Alternar para Modo Escuro\tCtrl+D" },
-                false,
-                true,
-            );
+            menu_add_item(hmenu, 13, "Abrir último log no Bloco de Notas", false, self.last_log_path.is_some());
             menu_add_item(hmenu, 9, "Abrir Monitor de Recursos", false, true);
             menu_add_item(hmenu, 10, "Configurações...", false, true);
 
@@ -525,7 +536,6 @@ impl App {
             (2, UiAction::OpenRunDialog),
             (3, UiAction::WidgetPresetBar),
             (4, UiAction::WidgetPresetCard),
-            (20, UiAction::ToggleThemeQuick),
             (21, UiAction::ToggleWidgetSparklines),
             (22, UiAction::ToggleWidgetHideFullscreen),
             (23, UiAction::Close),
@@ -564,7 +574,6 @@ impl App {
             menu_add_sep(hmenu);
             menu_add_item(hmenu, 21, "Mini-gráficos ao vivo", self.cfg.widget_show_sparklines, true);
             menu_add_item(hmenu, 22, "Ocultar em jogos tela cheia", self.cfg.widget_hide_on_fullscreen, true);
-            menu_add_item(hmenu, 20, if self.is_dark() { "Alternar para Modo Claro" } else { "Alternar para Modo Escuro" }, false, true);
             menu_add_sep(hmenu);
             menu_add_item(hmenu, 23, "Fechar", false, true);
 
@@ -943,10 +952,56 @@ impl App {
             UiAction::Close => unsafe {
                 PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
             },
-            UiAction::ToggleThemeQuick => {
-                self.cfg.theme = if self.is_dark() { ThemeMode::Light } else { ThemeMode::Dark };
-                self.apply_dwm();
-                self.cfg.save();
+            UiAction::ToggleTabRecording => {
+                if self.recorder.is_active() {
+                    if let Some(done) = self.recorder.stop() {
+                        self.ui.recording = None;
+                        self.last_log_path = Some(done.path.to_string_lossy().to_string());
+                        self.reset_telemetry_timer();
+                        self.ui.show_toast_action(
+                            format!("Log criado na Área de Trabalho: {} ({} amostras) — clique para abrir", done.file_name, done.samples),
+                            UiAction::OpenLastLog,
+                        );
+                    }
+                } else if self.ui.active_tab == NavTab::Settings {
+                    self.ui.show_toast("Abra uma aba de monitoramento para gravar o log.");
+                } else {
+                    let tab = self.ui.active_tab;
+                    if tab == NavTab::Connections && self.engine.snapshot.connections.is_empty() {
+                        self.engine.refresh_connections();
+                    } else if tab == NavTab::Startup && self.engine.snapshot.startup_apps.is_empty() {
+                        self.engine.refresh_startup();
+                    } else if tab == NavTab::Services && self.engine.snapshot.services.is_empty() {
+                        self.engine.refresh_services();
+                    }
+                    match self.recorder.start(tab, self.cfg.refresh_rate.label_pt()) {
+                        Ok(started_at) => {
+                            self.ui.recording = Some(RecordingUiState {
+                                tab,
+                                started_at,
+                                samples: 0,
+                            });
+                            self.record_current_sample();
+                            self.reset_telemetry_timer();
+                            self.ui.show_toast(format!(
+                                "Gravando log de {}... Clique novamente para parar.",
+                                tab.label_pt()
+                            ));
+                        }
+                        Err(e) => {
+                            self.ui.show_toast(format!("Erro ao iniciar gravação: {}", e));
+                        }
+                    }
+                }
+            }
+            UiAction::OpenLastLog => {
+                if let Some(ref p) = self.last_log_path {
+                    open_in_notepad(self.hwnd, p);
+                    self.ui.toast = None;
+                    self.ui.toast_action = None;
+                } else {
+                    self.ui.show_toast("Nenhum log gravado nesta sessão ainda.");
+                }
             }
             UiAction::ToggleWidgetMode => {
                 let next = !self.cfg.widget_mode;
@@ -969,7 +1024,10 @@ impl App {
                     let prev = self.ui.active_tab;
                     self.ui.active_tab = tab;
                     self.ui.scroll_y = 0;
-                    if prev == NavTab::Connections && tab != NavTab::Connections {
+                    if prev == NavTab::Connections
+                        && tab != NavTab::Connections
+                        && self.recorder.active_tab() != Some(NavTab::Connections)
+                    {
                         self.engine.release_transient_caches();
                     }
                     if tab == NavTab::Connections {
@@ -1693,6 +1751,30 @@ impl App {
         self.invalidate();
     }
 
+    fn record_current_sample(&mut self) {
+        let Some(rec_tab) = self.recorder.active_tab() else {
+            return;
+        };
+        if rec_tab == NavTab::Startup {
+            self.engine.refresh_startup();
+        } else if rec_tab == NavTab::Services {
+            self.engine.refresh_services();
+        }
+        match self.recorder.record_sample(&self.engine.snapshot, self.ui.conn_filter) {
+            Ok(n) => {
+                if let Some(ref mut r) = self.ui.recording {
+                    r.samples = n;
+                }
+            }
+            Err(e) => {
+                let _ = self.recorder.stop();
+                self.ui.recording = None;
+                self.reset_telemetry_timer();
+                self.ui.show_toast(format!("Gravação interrompida: {}", e));
+            }
+        }
+    }
+
     fn start_status_refresh_poll(&mut self) {
         self.status_poll_ticks = 12; // Check every 400ms for ~4.8s after UAC prompt
         unsafe {
@@ -1720,10 +1802,6 @@ impl App {
                 },
             );
             add(TRAY_CMD_RUN, "Executar nova tarefa...");
-            add(
-                TRAY_CMD_THEME,
-                if self.is_dark() { "Alternar para Modo Claro" } else { "Alternar para Modo Escuro" },
-            );
             AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
             add(TRAY_CMD_EXIT, "Sair");
 
@@ -1757,9 +1835,6 @@ impl App {
                     self.restore_from_tray_or_minimized();
                     self.open_run_dialog();
                 }
-                TRAY_CMD_THEME => {
-                    self.execute_action(UiAction::ToggleThemeQuick, 0, 0);
-                }
                 TRAY_CMD_EXIT => {
                     PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
                 }
@@ -1772,6 +1847,8 @@ impl App {
         if id == TIMER_CARET {
             if self.ui.focus != TextFocus::None {
                 self.ui.caret_visible = !self.ui.caret_visible;
+                self.invalidate();
+            } else if self.ui.recording.is_some() {
                 self.invalidate();
             }
             return;
@@ -1857,6 +1934,9 @@ impl App {
 
         let visible = unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 };
         self.sample_live_now(false);
+        if self.recorder.is_active() {
+            self.record_current_sample();
+        }
         self.update_tray_tip();
         if visible {
             self.invalidate();
@@ -1953,10 +2033,6 @@ impl App {
                 }
                 'W' | 'w' => {
                     self.execute_action(UiAction::ToggleWidgetMode, 0, 0);
-                    return;
-                }
-                'D' | 'd' => {
-                    self.execute_action(UiAction::ToggleThemeQuick, 0, 0);
                     return;
                 }
                 'V' | 'v' => {
@@ -2156,22 +2232,24 @@ impl App {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_NCCALCSIZE && wp != 0 {
+    if msg == WM_NCCALCSIZE {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let is_popup = (style & WS_POPUP) != 0;
-        if !is_popup && IsZoomed(hwnd) != 0 {
-            let params = &mut *(lp as *mut NCCALCSIZE_PARAMS);
-            let dpi = GetDpiForWindow(hwnd).max(96);
-            let fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi)
-                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-            let fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi)
-                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-            params.rgrc[0].left += fx;
-            params.rgrc[0].right -= fx;
-            params.rgrc[0].top += fy;
-            params.rgrc[0].bottom -= fy;
+        if !is_popup {
+            if wp != 0 && IsZoomed(hwnd) != 0 {
+                let params = &mut *(lp as *mut NCCALCSIZE_PARAMS);
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi)
+                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                let fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi)
+                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                params.rgrc[0].left += fx;
+                params.rgrc[0].right -= fx;
+                params.rgrc[0].top += fy;
+                params.rgrc[0].bottom -= fy;
+            }
+            return 0;
         }
-        return 0;
     }
     if msg == WM_NCACTIVATE && IsIconic(hwnd) == 0 {
         return DefWindowProcW(hwnd, msg, wp, -1);
@@ -2198,7 +2276,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             0
         }
-        WM_NCCALCSIZE => DefWindowProcW(hwnd, msg, wp, lp),
         WM_NCHITTEST => {
             let (sx, sy) = lparam_point(lp);
             app.on_nchittest(sx, sy)
@@ -2224,7 +2301,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let kind = wp as u32;
             if kind == SIZE_MINIMIZED {
                 app.canvas.free_surface();
-                app.engine.release_transient_caches();
+                if !app.recorder.is_active() {
+                    app.engine.release_transient_caches();
+                }
                 if app.cfg.minimize_to_tray {
                     app.enter_tray_low_ram();
                 } else {
@@ -2470,6 +2549,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_CLOSE => {
+            let _ = app.recorder.stop();
+            app.ui.recording = None;
             app.save_current_geometry();
             app.cfg.save();
             DestroyWindow(hwnd);
@@ -2878,6 +2959,8 @@ fn main() {
         in_mode_switch: false,
         size_move_start: None,
         status_poll_ticks: 0,
+        recorder: TabRecorder::default(),
+        last_log_path: None,
     });
 
     unsafe {
