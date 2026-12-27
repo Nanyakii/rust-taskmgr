@@ -1,8 +1,8 @@
-# Gerenciador de Tarefas em Rust — rust-taskmgr
+# Gerenciador de tarefas em Rust — rust-taskmgr
 
-Gerenciador de tarefas leve para Windows, escrito em Rust puro, com visual inspirado no Windows 11. Alternativa rápida ao Gerenciador de Tarefas da Microsoft para quem quer monitorar processos, CPU, memória, disco, rede e GPU sem Electron, sem WebView2 e com consumo baixo de RAM.
+Gerenciador de tarefas em Rust: gerenciador de tarefas leve para Windows, escrito em Rust puro, com visual inspirado no Windows 11. Alternativa rápida ao Gerenciador de Tarefas da Microsoft para quem quer monitorar processos, CPU, memória, disco, rede e GPU sem Electron, sem WebView2 e com consumo baixo de RAM.
 
-**Palavras-chave:** Windows, Microsoft Windows, Windows 11, Windows 10, gerenciador de tarefas, task manager, Rust, otimização, desempenho, performance, monitoramento, processos, CPU, memória RAM, GPU, widget, leve, notebook, computador.
+**Palavras-chave:** Gerenciador de tarefas em Rust, gerenciador de tarefas Rust, Windows, Microsoft Windows, Windows 11, Windows 10, gerenciador de tarefas, task manager, Rust, otimização, desempenho, performance, monitoramento, processos, CPU, memória RAM, GPU, widget, leve, notebook, computador.
 
 ![Processos no tema escuro](docs/imagens/processos-escuro.png)
 
