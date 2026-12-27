@@ -1,0 +1,59 @@
+GERENCIADOR DE TAREFAS EM RUST v2.0 (Ultra Leve + Visual Windows 11 + Widget Flutuante)
+========================================================================================
+
+DESTAQUES v2.0
+  - Abertura instantanea (< 150 ms ate a primeira janela!) com inicializacao assincrona
+    de PDH/DXGI em segundo plano.
+  - Consumo minimo de RAM (sem NVML/Electron/WebView2/GPUI: ~6 a 10 MB no modo Widget,
+    ~18 a 30 MB no modo completo em 225% DPI e < 5 a 8 MB minimizado na bandeja, contra
+    ~74 MB do Windows 11 nativo).
+  - Icones reais para TODOS os processos: programas Win32, apps UWP/Microsoft Store/MSIX
+    (via AppsFolder / AppxManifest.xml), escudo autentico do Microsoft Defender (MsMpEng /
+    SecurityHealthService) e icones nativos do Windows 11, com cache 32x32 deduplicado.
+  - Substituicao integrada do Gerenciador de Tarefas do Windows dentro de Configuracoes
+    (Ctrl+Shift+Esc, Menu Iniciar e clique direito na Barra de Tarefas), com botoes para
+    Ativar, Restaurar o original da Microsoft ou Abrir o da Microsoft uma vez!
+  - Paridade completa com o Gerenciador de Tarefas nativo do Windows 11:
+      * Processos: agrupamento expansivel, sombreamento verde de intensidade, pesquisa em
+        tempo real (nome, PID ou nota), Modo de Eficiencia real (EcoQoS), Suspender e
+        Retomar processo (NtSuspendProcess/NtResumeProcess), Definir afinidade de CPU
+        (dialogo interativo CPU 0..N-1), todas as 6 prioridades, Abrir local do arquivo,
+        Propriedades, Pesquisar online, Copiar nome/PID/caminho/linha de comando,
+        Ir para Detalhes/Processo e controle direto de GPU (Mover para GPU 1 GTX 1660 Ti
+        / GPU 0 Intel e reiniciar ou definir preferencia do Windows).
+      * Desempenho: CPU (geral e nucleos logicos + GHz Turbo), Memoria com Barra de
+        Composicao real (Em uso / Modificada / Em espera / Livre + Compactada + velocidade
+        SMBIOS), Discos, Rede e GPUs (GPU 0 Intel + GPU 1 NVIDIA via WDDM D3DKMT sem NVML).
+      * Conexoes: aba dedicada de conexoes TCP/UDP (IPv4 + IPv6) ao vivo com icones reais,
+        filtros rapidos e opcao Fechar conexao TCP (SetTcpEntry).
+      * Historico de aplicativos, Aplicativos de inicializacao, Usuarios, Detalhes e Servicos.
+  - Melhores recursos portados do Argus com zero peso extra:
+      * Fixar no topo e Notas personalizadas por processo (salvas em config.json).
+      * Painel lateral "Detalhes do processo" opcional (recolhido por padrao).
+      * Regras automaticas de processos (EcoQoS, Prioridade ou GPU 1 automaticos ao abrir).
+      * "Quem esta travando este arquivo?" via Restart Manager (rstrtmgr.dll sob demanda).
+      * Confirmacao opcional antes de encerrar processos e Esc minimiza janela.
+  - Modo Widget Flutuante / Fixar na Barra de Tarefas (Ctrl+W ou icone de alfinete).
+
+ATALHOS DE TECLADO
+  - Ctrl + N     : Executar nova tarefa
+  - Ctrl + F     : Focar barra de pesquisa
+  - Ctrl + W     : Alternar Modo Widget Flutuante / Fixar na barra de tarefas
+  - Ctrl + D     : Alternar Modo Escuro / Modo Claro
+  - Del          : Finalizar processo selecionado
+  - F5           : Atualizar metricas imediatamente
+  - Esc          : Fechar dialogo / limpar pesquisa / recolher painel / minimizar janela
+
+LINHA DE COMANDO (OPCOES AVANCADAS)
+  - --widget             : Abre diretamente como Widget flutuante / barra de tarefas
+  - --full               : Abre no modo completo
+  - --replace-taskmgr    : Ativa substituicao do taskmgr.exe do Windows (eleva via UAC)
+  - --restore-taskmgr    : Restaura o Gerenciador de Tarefas da Microsoft (eleva via UAC)
+  - --open-native-taskmgr: Abre o Gerenciador de Tarefas da Microsoft uma vez
+
+COMO USAR
+  - Execute Abrir.bat (ou GerenciadorDeTarefas.exe) para abrir no modo completo.
+  - Execute AbrirWidget.bat para abrir direto como Widget fixado na barra de tarefas.
+  - Execute Substituir_TaskMgr_Windows.bat ou use o card em Configuracoes para substituir
+    o Gerenciador nativo (Ctrl+Shift+Esc). Para reverter, use Restaurar_TaskMgr_Windows.bat
+    ou o botao "Restaurar Gerenciador da Microsoft" em Configuracoes.
